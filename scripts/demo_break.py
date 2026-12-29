@@ -9,7 +9,10 @@ def burn(duration):
 
 if __name__ == "__main__":
     n = multiprocessing.cpu_count()
-    print(f"Burning CPU on {n} cores for 60s. Run agent in another window.")
+    print(f"Burning CPU on {n} cores for 60s.")
     procs = [multiprocessing.Process(target=burn, args=(60,)) for _ in range(n)]
-    for p in procs: p.start()
-    for p in procs: p.join()
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+    print("Done.")
