@@ -1,5 +1,5 @@
-﻿"""Sentinel agent: connects to the MCP server in-process, runs tool-calling
-against any OpenAI-compatible local or cloud endpoint, then adds RAG context."""
+﻿"""Sentinel agent v2: multi-step tool calling + structured DiagnosisReport
+validated by a deterministic verifier with bounded repair loop."""
 import asyncio
 import json
 import os
@@ -7,12 +7,15 @@ import sys
 
 from fastmcp import Client
 from openai import OpenAI
+from pydantic import ValidationError
 
 from agent import prompts, rag
+from agent.schema import DiagnosisReport
+from agent.verify import extract_json_block, verify_report
 from mcp_server.server import mcp as sentinel_server
 
-BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:1235/v1")
-MODEL = os.getenv("LLM_MODEL", "llama-3.2-3b-instruct")
+BASE_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:1235/v1")
+MODEL = os.getenv("LLM_MODEL", "qwen2.5-7b-instruct-1m")
 API_KEY = os.getenv("LLM_API_KEY", "lm-studio")
 
 
@@ -45,6 +48,37 @@ def _extract_result_text(result) -> str:
     return str(result)
 
 
+def _parse_report(raw_text: str) -> DiagnosisReport:
+    json_str = extract_json_block(raw_text)
+    data = json.loads(json_str)
+    return DiagnosisReport.model_validate(data)
+
+
+def _build_repair_hint(candidate: DiagnosisReport | None, errs: list[str]) -> str:
+    joined = " ; ".join(errs)
+    hint = f"Fix these verification errors and return valid JSON only: {joined}."
+    if candidate and candidate.metrics:
+        actual = None
+        threshold = None
+        for k, v in candidate.metrics.items():
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            kl = k.lower()
+            if "threshold" in kl or "limit" in kl:
+                threshold = fv
+            elif any(x in kl for x in ("percent", "usage", "cpu", "mem", "disk")):
+                actual = fv
+        if actual is not None and threshold is not None and actual < threshold:
+            hint += (
+                f" MATH CHECK: {actual} is LESS THAN {threshold}. "
+                "You MUST set threshold_exceeded to false, severity to 'ok' or 'info', "
+                "and write in diagnosis that usage is BELOW the threshold."
+            )
+    return hint
+
+
 async def diagnose(question: str, model: str = MODEL) -> dict:
     llm = OpenAI(base_url=BASE_URL, api_key=API_KEY)
 
@@ -59,6 +93,7 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
         tool_calls_made = []
         total_calls = 0
         MAX_TOTAL_CALLS = 3
+        seen_calls = set()
 
         for _ in range(4):
             if total_calls >= MAX_TOTAL_CALLS:
@@ -76,7 +111,6 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
                 messages.append({"role": "assistant", "content": msg.content or ""})
                 break
 
-            # Cap how many tool calls we execute in a single turn
             calls_to_run = msg.tool_calls[: MAX_TOTAL_CALLS - total_calls]
 
             messages.append({
@@ -102,6 +136,16 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
                 except json.JSONDecodeError:
                     args = {}
 
+                key = (name, json.dumps(args, sort_keys=True))
+                if key in seen_calls:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps({"note": "duplicate call skipped"}),
+                    })
+                    continue
+                seen_calls.add(key)
+
                 try:
                     result = await mcp_client.call_tool(name, args)
                     text = _extract_result_text(result)
@@ -121,15 +165,66 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
             f"[runbook:{h['title']}#{h['heading']}]\n{h['text']}" for h in hits
         ) or "(no matching runbooks)"
 
-        final = llm.chat.completions.create(
-            model=model,
-            messages=messages + [
-                {"role": "user", "content": prompts.FINAL.format(rag=rag_block)}
-            ],
-        )
+        report: DiagnosisReport | None = None
+        verification_errors: list[str] = []
+        synth_messages = messages + [
+            {"role": "user", "content": prompts.STRUCTURED_FINAL.format(rag=rag_block)}
+        ]
+
+        for attempt in range(4):
+            try:
+                final = llm.chat.completions.create(
+                    model=model,
+                    messages=synth_messages,
+                    response_format={"type": "json_object"},
+                )
+            except Exception:
+                final = llm.chat.completions.create(
+                    model=model,
+                    messages=synth_messages,
+                )
+
+            raw = final.choices[0].message.content or ""
+            try:
+                candidate = _parse_report(raw)
+            except (json.JSONDecodeError, ValidationError) as e:
+                verification_errors = [f"schema error: {e}"]
+                synth_messages.append({"role": "assistant", "content": raw})
+                synth_messages.append({
+                    "role": "user",
+                    "content": "Return ONLY valid JSON matching the schema. Errors: " + "; ".join(verification_errors),
+                })
+                continue
+
+            ok, errs = verify_report(candidate, tool_calls_made, hits)
+            if ok:
+                report = candidate
+                verification_errors = []
+                break
+
+            verification_errors = errs
+            synth_messages.append({"role": "assistant", "content": raw})
+            synth_messages.append({
+                "role": "user",
+                "content": _build_repair_hint(candidate, errs),
+            })
+
+        if report is None:
+            report = DiagnosisReport(
+                diagnosis="insufficient evidence: structured report failed verification",
+                severity="unknown",
+                metrics={},
+                threshold_exceeded=None,
+                evidence=[],
+                recommended_action=None,
+                proposed_tool_call=None,
+                confidence=0.0,
+            )
 
         return {
-            "answer": final.choices[0].message.content,
+            "report": report.model_dump(),
+            "verified": report.severity != "unknown" and not verification_errors,
+            "verification_errors": verification_errors,
             "tool_calls": tool_calls_made,
             "rag_hits": [f"{h['title']}#{h['heading']}" for h in hits],
         }
@@ -145,5 +240,8 @@ if __name__ == "__main__":
     print("\n=== RAG HITS ===")
     for h in result["rag_hits"]:
         print(f"  {h}")
-    print("\n=== ANSWER ===")
-    print(result["answer"])
+    print("\n=== VERIFIED ===", result["verified"])
+    if result["verification_errors"]:
+        print("Errors:", result["verification_errors"])
+    print("\n=== STRUCTURED REPORT ===")
+    print(json.dumps(result["report"], indent=2))

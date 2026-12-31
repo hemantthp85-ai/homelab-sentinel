@@ -5,6 +5,7 @@ RULES:
 2. Do NOT invent tool names, service names, or numbers.
 3. Keep tool calls minimal - usually 1-3 is enough.
 4. If the user's question is not about the machine, say you cannot help.
+5. Be strictly factual. Do NOT agree with the user if the numbers say otherwise.
 """
 
 FINAL = """Here is relevant documentation context retrieved from runbooks:
@@ -31,4 +32,50 @@ Use this exact format:
 **Recommendation:** concrete next steps.
 
 If a claim has no evidence, omit it or say "insufficient evidence".
+"""
+
+STRUCTURED_FINAL = """Here is relevant documentation context retrieved from runbooks:
+
+{rag}
+
+Return ONLY a valid JSON object (no markdown, no extra text) matching this exact schema:
+
+{{
+  "diagnosis": "one or two sentences",
+  "severity": "ok | info | warning | critical | unknown",
+  "metrics": {{"disk_percent": 0.0, "threshold": 95.0}},
+  "threshold_exceeded": false,
+  "evidence": [
+    {{"kind": "tool", "ref": "tool:TOOL_NAME", "value": "optional short value"}},
+    {{"kind": "runbook", "ref": "runbook:DOC#HEADING", "value": null}}
+  ],
+  "recommended_action": "string or null",
+  "proposed_tool_call": null,
+  "confidence": 0.0
+}}
+
+MATH RULES (MUST FOLLOW):
+1. Compare the actual number from the tool result with the threshold number.
+2. If actual < threshold:
+   - threshold_exceeded MUST be false
+   - severity MUST be "ok" or "info"
+   - diagnosis MUST say "below the threshold" or "normal"
+3. If actual >= threshold:
+   - threshold_exceeded MUST be true
+   - severity MUST be "warning" or "critical"
+   - diagnosis MUST say "above the threshold" or "exceeded"
+4. Ignore words like "almost full" in the user question if the actual number is below the threshold.
+
+EXAMPLE CORRECT MATH:
+Tool says disk_percent = 81.3, runbook says threshold = 95.
+81.3 < 95, so:
+- "threshold_exceeded": false
+- "severity": "ok"
+- "diagnosis": "Disk usage is 81.3%, which is below the 95% threshold."
+
+OTHER RULES:
+- Use ONLY numbers from tool results above.
+- Only cite tools that were actually called in this run.
+- Only cite runbooks from the context above.
+- In JSON strings, use forward slashes for Windows paths like "C:/". NEVER use "C:\".
 """
