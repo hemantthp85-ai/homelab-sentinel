@@ -38,6 +38,10 @@ STRUCTURED_FINAL = """Here is relevant documentation context retrieved from runb
 
 {rag}
 
+Here are similar past incidents (use ONLY if relevant; may be empty):
+
+{incidents}
+
 Return ONLY a valid JSON object (no markdown, no extra text) matching this exact schema:
 
 {{
@@ -47,7 +51,8 @@ Return ONLY a valid JSON object (no markdown, no extra text) matching this exact
   "threshold_exceeded": false,
   "evidence": [
     {{"kind": "tool", "ref": "tool:TOOL_NAME", "value": "optional short value"}},
-    {{"kind": "runbook", "ref": "runbook:DOC#HEADING", "value": null}}
+    {{"kind": "runbook", "ref": "runbook:DOC#HEADING", "value": null}},
+    {{"kind": "incident", "ref": "incident:ID", "value": null}}
   ],
   "recommended_action": "string or null",
   "proposed_tool_call": null,
@@ -77,5 +82,6 @@ OTHER RULES:
 - Use ONLY numbers from tool results above.
 - Only cite tools that were actually called in this run.
 - Only cite runbooks from the context above.
+- Only cite past incidents with "kind": "incident" and ref "incident:ID" if used.
 - In JSON strings, use forward slashes for Windows paths like "C:/". NEVER use "C:\".
 """

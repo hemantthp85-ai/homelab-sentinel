@@ -10,7 +10,6 @@ def _normalize_ref(ref: str) -> str:
 
 
 def sanitize_json_text(text: str) -> str:
-    """Repair common LLM JSON mistakes, especially single backslashes in Windows paths."""
     text = re.sub(r'"([A-Za-z]):\\"', r'"\1:/"', text)
     text = re.sub(r'(?<!\\)\\(?!["\\/bfnrtu])', r'\\\\', text)
     text = re.sub(r'(?<!\\)\\u(?![0-9a-fA-F]{4})', r'\\\\u', text)
@@ -18,7 +17,6 @@ def sanitize_json_text(text: str) -> str:
 
 
 def extract_json_block(text: str) -> str:
-    """Pull the first {...} JSON object from model text and repair common escape issues."""
     text = text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z0-9]*\s*", "", text)
@@ -36,8 +34,10 @@ def verify_report(
     report: DiagnosisReport,
     tool_calls_made: list[dict],
     rag_hits: list[dict],
+    incident_hits: list[dict] | None = None,
 ) -> tuple[bool, list[str]]:
     errors: list[str] = []
+    incident_hits = incident_hits or []
 
     called_tools = {tc["name"].lower() for tc in tool_calls_made}
     rag_titles = set()
@@ -46,6 +46,8 @@ def verify_report(
         heading = str(h.get("heading", "")).lower()
         rag_titles.add(title)
         rag_titles.add(f"{title}#{heading}")
+
+    incident_ids = {str(inc.get("id")) for inc in incident_hits}
 
     if not report.evidence:
         errors.append("evidence list is empty")
@@ -60,6 +62,10 @@ def verify_report(
             rb = norm.replace("runbook:", "")
             if not any(rb == t or rb.startswith(t + "#") or t in rb for t in rag_titles):
                 errors.append(f"runbook evidence not retrieved: {ev.ref!r}")
+        elif ev.kind == "incident":
+            inc_id = norm.replace("incident:", "").strip()
+            if inc_id not in incident_ids:
+                errors.append(f"incident evidence not retrieved: {ev.ref!r}")
 
     # Threshold direction check
     if report.threshold_exceeded is not None and report.metrics:
@@ -88,7 +94,6 @@ def verify_report(
                     f"threshold inverted: actual {actual} >= threshold {threshold} but threshold_exceeded=false"
                 )
 
-            # Text + severity consistency check
             diag_lower = report.diagnosis.lower()
             if actual < threshold and report.threshold_exceeded is False:
                 positive_claim = re.search(

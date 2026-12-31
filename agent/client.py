@@ -1,5 +1,6 @@
 ﻿"""Sentinel agent v2: multi-step tool calling + structured DiagnosisReport
-validated by a deterministic verifier with bounded repair loop."""
+validated by a deterministic verifier with bounded repair loop,
+plus hybrid RAG and episodic incident memory."""
 import asyncio
 import json
 import os
@@ -160,15 +161,28 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
                     "content": text,
                 })
 
+        # Hybrid RAG (runbooks) + Episodic memory (past incidents)
         hits = rag.retrieve(question, k=4)
         rag_block = "\n\n".join(
             f"[runbook:{h['title']}#{h['heading']}]\n{h['text']}" for h in hits
         ) or "(no matching runbooks)"
 
+        inc_hits = rag.retrieve_incidents(question, k=2)
+        inc_block = "\n\n".join(
+            f"[past-incident:{inc['id']}] (score={inc['score']:.2f}) "
+            f"Q: {inc['trigger_question']} | Diagnosis: {inc['diagnosis_json']}"
+            for inc in inc_hits
+        ) or "(no similar past incidents)"
+
         report: DiagnosisReport | None = None
         verification_errors: list[str] = []
         synth_messages = messages + [
-            {"role": "user", "content": prompts.STRUCTURED_FINAL.format(rag=rag_block)}
+            {
+                "role": "user",
+                "content": prompts.STRUCTURED_FINAL.format(
+                    rag=rag_block, incidents=inc_block
+                ),
+            }
         ]
 
         for attempt in range(4):
@@ -196,7 +210,7 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
                 })
                 continue
 
-            ok, errs = verify_report(candidate, tool_calls_made, hits)
+            ok, errs = verify_report(candidate, tool_calls_made, hits, inc_hits)
             if ok:
                 report = candidate
                 verification_errors = []
@@ -221,12 +235,30 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
                 confidence=0.0,
             )
 
+        verified = report.severity != "unknown" and not verification_errors
+
+        # Save as episodic incident if verified
+        saved_incident_id = None
+        if verified:
+            try:
+                saved_incident_id = rag.save_incident(
+                    trigger_question=question,
+                    symptoms=question,
+                    diagnosis_json=json.dumps(report.model_dump()),
+                    resolution=report.recommended_action or "",
+                    resolved=report.severity in ("ok", "info"),
+                )
+            except Exception:
+                saved_incident_id = None
+
         return {
             "report": report.model_dump(),
-            "verified": report.severity != "unknown" and not verification_errors,
+            "verified": verified,
             "verification_errors": verification_errors,
             "tool_calls": tool_calls_made,
             "rag_hits": [f"{h['title']}#{h['heading']}" for h in hits],
+            "incident_hits": [f"incident:{inc['id']} ({inc['score']:.2f})" for inc in inc_hits],
+            "saved_incident_id": saved_incident_id,
         }
 
 
@@ -240,8 +272,13 @@ if __name__ == "__main__":
     print("\n=== RAG HITS ===")
     for h in result["rag_hits"]:
         print(f"  {h}")
+    print("\n=== PAST INCIDENT HITS ===")
+    for inc in result["incident_hits"]:
+        print(f"  {inc}")
     print("\n=== VERIFIED ===", result["verified"])
     if result["verification_errors"]:
         print("Errors:", result["verification_errors"])
     print("\n=== STRUCTURED REPORT ===")
     print(json.dumps(result["report"], indent=2))
+    if result["saved_incident_id"]:
+        print(f"\nSaved as incident #{result['saved_incident_id']}")
