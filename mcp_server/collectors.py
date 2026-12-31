@@ -264,3 +264,33 @@ def disk_usage(path: str) -> dict:
         "free_gb": du.free // (1024 ** 3),
         "percent": round(du.used / du.total * 100, 1),
     }
+def get_top_processes(limit: int = 10) -> list[dict]:
+    """Return top processes by CPU/memory."""
+    procs = []
+    for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
+        try:
+            info = p.info
+            procs.append({
+                "pid": info.get("pid"),
+                "name": info.get("name") or "unknown",
+                "cpu_percent": round(float(info.get("cpu_percent") or 0.0), 1),
+                "memory_percent": round(float(info.get("memory_percent") or 0.0), 1),
+            })
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    procs.sort(key=lambda x: (x["cpu_percent"], x["memory_percent"]), reverse=True)
+    return procs[:limit]
+
+
+def get_memory_pressure() -> dict:
+    """Return memory and swap pressure."""
+    vm = psutil.virtual_memory()
+    sw = psutil.swap_memory()
+    return {
+        "total_mb": vm.total // (1024 * 1024),
+        "available_mb": vm.available // (1024 * 1024),
+        "used_mb": (vm.total - vm.available) // (1024 * 1024),
+        "percent": vm.percent,
+        "swap_used_mb": sw.used // (1024 * 1024),
+        "swap_percent": sw.percent,
+    }

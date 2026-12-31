@@ -1,10 +1,10 @@
-﻿"""Sentinel agent v2: multi-step tool calling + structured DiagnosisReport
-validated by a deterministic verifier with bounded repair loop,
-plus hybrid RAG and episodic incident memory."""
+﻿"""Sentinel agent v2: multi-MCP routing, structured DiagnosisReport,
+deterministic verifier, hybrid RAG + incident memory, and --approve mode."""
 import asyncio
 import json
 import os
 import sys
+from contextlib import AsyncExitStack
 
 from fastmcp import Client
 from openai import OpenAI
@@ -13,11 +13,15 @@ from pydantic import ValidationError
 from agent import prompts, rag
 from agent.schema import DiagnosisReport
 from agent.verify import extract_json_block, verify_report
-from mcp_server.server import mcp as sentinel_server
+from mcp_server import safety
+from mcp_servers.control.server import control_mcp
+from mcp_servers.telemetry.server import telemetry_mcp
 
 BASE_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:1235/v1")
 MODEL = os.getenv("LLM_MODEL", "qwen2.5-7b-instruct-1m")
 API_KEY = os.getenv("LLM_API_KEY", "lm-studio")
+
+LLM_HIDDEN_TOOLS = {"execute_restart"}
 
 
 def _mcp_tool_to_openai(mcp_tool) -> dict:
@@ -83,9 +87,27 @@ def _build_repair_hint(candidate: DiagnosisReport | None, errs: list[str]) -> st
 async def diagnose(question: str, model: str = MODEL) -> dict:
     llm = OpenAI(base_url=BASE_URL, api_key=API_KEY)
 
-    async with Client(sentinel_server) as mcp_client:
-        mcp_tools = await mcp_client.list_tools()
-        openai_tools = [_mcp_tool_to_openai(t) for t in mcp_tools]
+    async with AsyncExitStack() as stack:
+        tel_client = await stack.enter_async_context(Client(telemetry_mcp))
+        ctrl_client = await stack.enter_async_context(Client(control_mcp))
+
+        tel_tools = await tel_client.list_tools()
+        ctrl_tools = await ctrl_client.list_tools()
+
+        tool_routes = {}
+        all_tools = []
+        for t in tel_tools:
+            tool_routes[t.name] = tel_client
+            all_tools.append(t)
+        for t in ctrl_tools:
+            tool_routes[t.name] = ctrl_client
+            all_tools.append(t)
+
+        openai_tools = [
+            _mcp_tool_to_openai(t)
+            for t in all_tools
+            if t.name not in LLM_HIDDEN_TOOLS
+        ]
 
         messages = [
             {"role": "system", "content": prompts.SYSTEM},
@@ -147,8 +169,9 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
                     continue
                 seen_calls.add(key)
 
+                target_client = tool_routes.get(name, tel_client)
                 try:
-                    result = await mcp_client.call_tool(name, args)
+                    result = await target_client.call_tool(name, args)
                     text = _extract_result_text(result)
                 except Exception as e:
                     text = json.dumps({"error": str(e)})
@@ -161,7 +184,6 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
                     "content": text,
                 })
 
-        # Hybrid RAG (runbooks) + Episodic memory (past incidents)
         hits = rag.retrieve(question, k=4)
         rag_block = "\n\n".join(
             f"[runbook:{h['title']}#{h['heading']}]\n{h['text']}" for h in hits
@@ -237,7 +259,6 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
 
         verified = report.severity != "unknown" and not verification_errors
 
-        # Save as episodic incident if verified
         saved_incident_id = None
         if verified:
             try:
@@ -262,8 +283,33 @@ async def diagnose(question: str, model: str = MODEL) -> dict:
         }
 
 
+async def approve_and_restart(action_id: str, target_id: str) -> dict:
+    """Operator approval path: signs HMAC token locally and calls execute_restart."""
+    token = safety.sign_approval_token(action_id, target_id, ttl_seconds=120)
+    async with Client(control_mcp) as ctrl_client:
+        result = await ctrl_client.call_tool(
+            "execute_restart",
+            {
+                "target_id": target_id,
+                "action_id": action_id,
+                "approval_token": token,
+            },
+        )
+        return json.loads(_extract_result_text(result))
+
+
 if __name__ == "__main__":
-    question = " ".join(sys.argv[1:]) or "What is the health of my machine?"
+    args = sys.argv[1:]
+    if args and args[0] == "--approve":
+        action_id = args[1]
+        target_id = "demo-worker"
+        if "--target" in args:
+            target_id = args[args.index("--target") + 1]
+        out = asyncio.run(approve_and_restart(action_id, target_id))
+        print(json.dumps(out, indent=2))
+        sys.exit(0)
+
+    question = " ".join(args) or "What is the health of my machine?"
     result = asyncio.run(diagnose(question))
 
     print("\n=== TOOL CALLS ===")

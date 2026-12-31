@@ -1,0 +1,6 @@
+﻿targets:
+  demo-worker:
+    description: "Safe harmless Python heartbeat worker for remediation demo"
+    script: "scripts/demo_worker.py"
+    heartbeat_file: "index/demo-worker.heartbeat"
+    pid_file: "index/demo-worker.pid"
